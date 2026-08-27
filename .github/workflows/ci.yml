@@ -1,0 +1,172 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  backend:
+    name: Backend (Pint, PHPStan, Pest, audit)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup PHP 8.4
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          extensions: pdo_sqlite, bcmath, intl, redis
+          coverage: none
+
+      - name: Install Composer dependencies
+        run: composer install --no-interaction --prefer-dist --no-progress
+
+      - name: Pint
+        run: ./vendor/bin/pint --test
+
+      - name: PHPStan
+        run: ./vendor/bin/phpstan analyse
+
+      - name: Pest
+        run: ./vendor/bin/pest
+
+      - name: Composer audit
+        run: composer audit
+
+  frontend:
+    name: Frontend (lint, tipos, Vitest, audit)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: ESLint
+        run: npm run lint
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Vitest
+        run: npm test
+
+      - name: npm audit
+        run: npm audit --audit-level=high
+
+  e2e:
+    name: Playwright E2E
+    runs-on: ubuntu-latest
+    needs: [backend, frontend]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup PHP 8.4
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          extensions: pdo_sqlite, bcmath, intl
+          coverage: none
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install backend dependencies
+        working-directory: backend
+        run: composer install --no-interaction --prefer-dist --no-progress
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Install Playwright Chromium
+        working-directory: frontend
+        run: npx playwright install chromium --with-deps
+
+      - name: Run E2E
+        working-directory: frontend
+        run: npm run test:e2e
+
+  images:
+    name: Build imagens de produção
+    runs-on: ubuntu-latest
+    needs: [backend, frontend]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build PHP (prod)
+        run: docker build -f docker/php/Dockerfile --target prod -t payparcel-app:ci .
+
+      - name: Build Nginx (ECS)
+        run: docker build -f docker/nginx/Dockerfile --target prod -t payparcel-nginx:ci .
+
+      - name: Build frontend (prod)
+        run: docker build -f frontend/Dockerfile --target prod -t payparcel-frontend:ci ./frontend
+
+  terraform:
+    name: Terraform fmt + validate
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: infra/terraform
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: '1.9.8'
+
+      - run: terraform fmt -check -recursive
+      - run: terraform init -backend=false
+      - run: terraform validate
+
+  compose-smoke:
+    name: Smoke + rollback (compose prod)
+    runs-on: ubuntu-latest
+    needs: [images]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Subir stack de produção
+        run: docker compose -f docker-compose.prod.yml up -d --build
+
+      - name: Migrar
+        run: docker compose -f docker-compose.prod.yml run --rm --no-deps --entrypoint php app artisan migrate --force
+
+      - name: Smoke
+        run: chmod +x scripts/smoke.sh scripts/rollback-rehearsal.sh && ./scripts/smoke.sh http://127.0.0.1:8080 40
+
+      - name: Ensaio de rollback
+        run: ./scripts/rollback-rehearsal.sh
+
+      - name: Logs em caso de falha
+        if: failure()
+        run: docker compose -f docker-compose.prod.yml logs --tail=200
+
+      - name: Desligar
+        if: always()
+        run: docker compose -f docker-compose.prod.yml down -v

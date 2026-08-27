@@ -1,0 +1,133 @@
+name: payparcel-prod
+
+# Imagens de produção, dados sem portas públicas. Usado no smoke/rollback da CI.
+# APP_KEY abaixo é só para o ensaio local — staging usa Secrets Manager.
+
+services:
+  nginx:
+    image: nginx:1.27-alpine
+    ports:
+      - "${SMOKE_PORT:-8080}:80"
+    volumes:
+      - ./docker/nginx/prod.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      app:
+        condition: service_started
+      frontend:
+        condition: service_started
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      target: prod
+
+  app:
+    build: &php-build
+      context: .
+      dockerfile: docker/php/Dockerfile
+      target: prod
+    environment: &app-env
+      CONTAINER_ROLE: app
+      APP_ENV: production
+      APP_DEBUG: "false"
+      APP_KEY: base64:c21va2Utb25seS1sb2NhbC1rZXktbm90LXNlY3JldCE=
+      APP_URL: http://localhost:8080
+      LOG_CHANNEL: stderr
+      LOG_LEVEL: info
+      DB_CONNECTION: pgsql
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_DATABASE: payparcel
+      DB_USERNAME: payparcel
+      DB_PASSWORD: secret
+      CACHE_STORE: redis
+      SESSION_DRIVER: redis
+      REDIS_HOST: redis
+      QUEUE_CONNECTION: rabbitmq
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: "5672"
+      RABBITMQ_USER: payparcel
+      RABBITMQ_PASSWORD: secret
+      RABBITMQ_VHOST: /
+      RABBITMQ_SSL: "false"
+      MAIL_MAILER: log
+      MAIL_FROM_ADDRESS: noreply@payparcel.test
+      PAYPARCEL_AUTO_APPROVE_ORDERS: "true"
+      PAYPARCEL_PAYMENT_PROVIDER: fake
+      PAYPARCEL_WEBHOOK_SECRET: fake-webhook-secret-dev
+      CORS_ALLOWED_ORIGINS: http://localhost:8080
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+
+  worker:
+    build: *php-build
+    command: ["worker"]
+    environment:
+      <<: *app-env
+      CONTAINER_ROLE: worker
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+
+  scheduler:
+    build: *php-build
+    command: ["scheduler"]
+    environment:
+      <<: *app-env
+      CONTAINER_ROLE: scheduler
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: payparcel
+      POSTGRES_USER: payparcel
+      POSTGRES_PASSWORD: secret
+    volumes:
+      - postgres-prod-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U payparcel -d payparcel"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  rabbitmq:
+    image: rabbitmq:3-management-alpine
+    environment:
+      RABBITMQ_DEFAULT_USER: payparcel
+      RABBITMQ_DEFAULT_PASS: secret
+    volumes:
+      - ./docker/rabbitmq/definitions.json:/etc/rabbitmq/definitions.json:ro
+      - ./docker/rabbitmq/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  postgres-prod-data:

@@ -1,0 +1,109 @@
+name: Deploy staging
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: deploy-staging
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: ECR + S3 + ECS + smoke
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    environment: staging
+
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION || 'eu-west-1' }}
+      IMAGE_TAG: ${{ github.sha }}
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+
+      - name: Sem credenciais AWS
+        if: vars.AWS_ROLE_ARN == ''
+        run: echo "AWS_ROLE_ARN vazio — deploy AWS ignorado. Smoke e rollback correm em ci.yml (compose.prod)."
+
+      - name: Configure AWS (OIDC)
+        if: vars.AWS_ROLE_ARN != ''
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login ECR
+        if: vars.AWS_ROLE_ARN != ''
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build e push imagens
+        if: vars.AWS_ROLE_ARN != ''
+        env:
+          ECR: ${{ steps.ecr.outputs.registry }}
+          APP_REPO: ${{ vars.ECR_APP_REPO }}
+          NGINX_REPO: ${{ vars.ECR_NGINX_REPO }}
+        run: |
+          docker build -f docker/php/Dockerfile --target prod -t "$APP_REPO:$IMAGE_TAG" -t "$APP_REPO:latest" .
+          docker build -f docker/nginx/Dockerfile --target prod -t "$NGINX_REPO:$IMAGE_TAG" -t "$NGINX_REPO:latest" .
+          docker push "$APP_REPO:$IMAGE_TAG"
+          docker push "$APP_REPO:latest"
+          docker push "$NGINX_REPO:$IMAGE_TAG"
+          docker push "$NGINX_REPO:latest"
+
+      - name: Build frontend e sync S3
+        if: vars.AWS_ROLE_ARN != ''
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+          aws s3 sync dist "s3://${{ vars.FRONTEND_BUCKET }}" --delete
+          aws cloudfront create-invalidation --distribution-id "${{ vars.CLOUDFRONT_DISTRIBUTION_ID }}" --paths '/*'
+
+      - name: Guardar task definition actual (rollback)
+        if: vars.AWS_ROLE_ARN != ''
+        id: previous
+        run: |
+          PREV=$(aws ecs describe-services --cluster "${{ vars.ECS_CLUSTER }}" --services "${{ vars.ECS_SERVICE_APP }}" --query 'services[0].taskDefinition' --output text)
+          echo "arn=$PREV" >> "$GITHUB_OUTPUT"
+
+      - name: Actualizar serviços ECS
+        if: vars.AWS_ROLE_ARN != ''
+        env:
+          ECS_CLUSTER: ${{ vars.ECS_CLUSTER }}
+          ECS_SERVICE_APP: ${{ vars.ECS_SERVICE_APP }}
+          ECS_SERVICE_WORKER: ${{ vars.ECS_SERVICE_WORKER }}
+          ECS_SERVICE_SCHEDULER: ${{ vars.ECS_SERVICE_SCHEDULER }}
+          ECR_APP_REPO: ${{ vars.ECR_APP_REPO }}
+          ECR_NGINX_REPO: ${{ vars.ECR_NGINX_REPO }}
+        run: |
+          chmod +x scripts/ecs-release.sh
+          ./scripts/ecs-release.sh
+
+      - name: Smoke público
+        if: vars.AWS_ROLE_ARN != ''
+        run: |
+          chmod +x scripts/smoke.sh
+          ./scripts/smoke.sh "${{ vars.STAGING_URL }}" 40
+
+      - name: Rollback automático
+        if: failure() && vars.AWS_ROLE_ARN != '' && steps.previous.outputs.arn != ''
+        run: |
+          echo "Smoke falhou — a restaurar ${{ steps.previous.outputs.arn }}"
+          aws ecs update-service \
+            --cluster "${{ vars.ECS_CLUSTER }}" \
+            --service "${{ vars.ECS_SERVICE_APP }}" \
+            --task-definition "${{ steps.previous.outputs.arn }}" \
+            --force-new-deployment
+          chmod +x scripts/smoke.sh
+          ./scripts/smoke.sh "${{ vars.STAGING_URL }}" 40

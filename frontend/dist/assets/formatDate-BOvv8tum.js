@@ -1,0 +1,1 @@
+function e(e){if(!e)return`—`;let t=e.length<=10?new Date(`${e}T00:00:00`):new Date(e);return Number.isNaN(t.getTime())?e:new Intl.DateTimeFormat(`pt-PT`,{day:`2-digit`,month:`short`,year:`numeric`}).format(t)}export{e as t};
